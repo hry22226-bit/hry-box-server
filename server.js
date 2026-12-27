@@ -10,7 +10,8 @@
  *   POST /api/login         { username, password }  → { token, username }
  *   POST /api/logout        （要トークン）
  *   GET  /api/logs          （要トークン）          → { entries }
- *   PUT  /api/logs          （要トークン）{ entries } → { ok, count }
+ *   PUT  /api/logs          （要トークン）{ entries } → { ok, entries }  ※既存の記録とIDで合わせる（消さない）
+ *   DELETE /api/logs/:id    （要トークン）         → { ok }  ※削除。削除済みIDは再登録されない
  *
  * 認証: Authorization: Bearer <token>
  */
@@ -34,6 +35,7 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 20;
 const MIN_PASSWORD = 8;
 const MAX_PASSWORD = 200;
+const MAX_TOMBSTONES = 5000;
 
 const USER_RE = /^[a-z0-9_]{3,20}$/;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -148,12 +150,32 @@ function readJson(req) {
   });
 }
 
+// 送られた記録を、サーバーの記録と ID で合わせる（送られていない記録は残す）
+function mergeLogs(u, incoming) {
+  const tomb = new Set(u.deleted || []);
+  const map = new Map(u.logs.map((e) => [e.id, e]));
+  for (const e of incoming) {
+    if (tomb.has(e.id)) continue; // 削除済みの記録は戻さない
+    map.set(e.id, e);
+  }
+  if (map.size > MAX_ENTRIES) throw new HttpError(400, `記録は${MAX_ENTRIES}件までです`);
+  u.logs = [...map.values()].sort((a, b) => (b.day + b.time).localeCompare(a.day + a.time));
+  return u.logs;
+}
+
+function deleteLog(u, id) {
+  u.logs = u.logs.filter((e) => e.id !== id);
+  if (!u.deleted) u.deleted = [];
+  if (!u.deleted.includes(id)) u.deleted.push(id);
+  if (u.deleted.length > MAX_TOMBSTONES) u.deleted.splice(0, u.deleted.length - MAX_TOMBSTONES);
+}
+
 function sanitizeEntries(list) {
   if (!Array.isArray(list) || list.length > MAX_ENTRIES) {
     throw new HttpError(400, `記録は${MAX_ENTRIES}件までです`);
   }
   return list.map((e) => {
-    if (!e || typeof e.text !== 'string' || typeof e.day !== 'string' || !DAY_RE.test(e.day)) {
+    if (!e || typeof e.id !== 'string' || !e.id || typeof e.text !== 'string' || typeof e.day !== 'string' || !DAY_RE.test(e.day)) {
       throw new HttpError(400, '記録の形式が正しくありません');
     }
     const text = Array.from(e.text.trim()).slice(0, MAX_TEXT).join('');
@@ -248,10 +270,20 @@ async function handle(req, res, url) {
   if (req.method === 'PUT' && p === '/api/logs') {
     const user = requireUser(req);
     const body = await readJson(req);
-    const entries = sanitizeEntries(body.entries);
-    db.users[user].logs = entries;
+    const incoming = sanitizeEntries(body.entries);
+    const entries = mergeLogs(db.users[user], incoming);
     saveDb();
-    return send(res, 200, { ok: true, count: entries.length });
+    return send(res, 200, { ok: true, count: entries.length, entries });
+  }
+
+  if (req.method === 'DELETE' && p.startsWith('/api/logs/')) {
+    const user = requireUser(req);
+    let id;
+    try { id = decodeURIComponent(p.slice('/api/logs/'.length)); } catch (_) { id = ''; }
+    if (!id || id.length > 64) throw new HttpError(400, 'IDが正しくありません');
+    deleteLog(db.users[user], id);
+    saveDb();
+    return send(res, 200, { ok: true });
   }
 
   return send(res, 404, { error: '見つかりません' });
