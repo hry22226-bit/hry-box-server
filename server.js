@@ -12,6 +12,9 @@
  *   GET  /api/logs          （要トークン）          → { entries }
  *   PUT  /api/logs          （要トークン）{ entries } → { ok, entries }  ※既存の記録とIDで合わせる（消さない）
  *   DELETE /api/logs/:id    （要トークン）         → { ok }  ※削除。削除済みIDは再登録されない
+ *   DELETE /api/account     （要トークン）{ password } → { ok }  ※アカウントと全記録を完全削除
+ *
+ * トークンには有効期限がありません。ログアウトするか、アカウントを削除すると無効になります。
  *
  * 認証: Authorization: Bearer <token>
  */
@@ -27,7 +30,6 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*')
   .split(',').map(s => s.trim()).filter(Boolean);
 
-const SESSION_DAYS = 30;
 const MAX_BODY_BYTES = 512 * 1024;
 const MAX_ENTRIES = 3000;
 const MAX_TEXT = 120;
@@ -85,7 +87,7 @@ function hashPassword(pass, saltHex) {
 
 function issueToken(user) {
   const token = crypto.randomBytes(32).toString('base64url');
-  db.sessions[sha256(token)] = { user, exp: Date.now() + SESSION_DAYS * 24 * 3600 * 1000 };
+  db.sessions[sha256(token)] = { user, created: Date.now() }; // 期限なし
   saveDb();
   return token;
 }
@@ -95,13 +97,7 @@ function userFromRequest(req) {
   if (!m) return null;
   const key = sha256(m[1]);
   const s = db.sessions[key];
-  if (!s) return null;
-  if (s.exp < Date.now()) {
-    delete db.sessions[key];
-    saveDb();
-    return null;
-  }
-  return s.user;
+  return s ? s.user : null;
 }
 
 function requireUser(req) {
@@ -276,6 +272,26 @@ async function handle(req, res, url) {
     return send(res, 200, { ok: true, count: entries.length, entries });
   }
 
+  if (req.method === 'DELETE' && p === '/api/account') {
+    const user = requireUser(req);
+    if (!allowAttempt(clientIp(req))) throw new HttpError(429, '試行回数が多すぎます。しばらくしてからお試しください');
+    const body = await readJson(req);
+    const pass = String(body.password || '');
+    const acc = db.users[user];
+    let ok = false;
+    if (acc && pass) {
+      const hash = await hashPassword(pass, acc.salt);
+      ok = crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(acc.hash, 'hex'));
+    }
+    if (!ok) throw new HttpError(403, 'パスワードが違います');
+    delete db.users[user];
+    for (const k of Object.keys(db.sessions)) {
+      if (db.sessions[k].user === user) delete db.sessions[k];
+    }
+    saveDb();
+    return send(res, 200, { ok: true });
+  }
+
   if (req.method === 'DELETE' && p.startsWith('/api/logs/')) {
     const user = requireUser(req);
     let id;
@@ -306,16 +322,6 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
-
-// 期限切れセッションを定期的に削除
-setInterval(() => {
-  const now = Date.now();
-  let changed = false;
-  for (const k of Object.keys(db.sessions)) {
-    if (db.sessions[k].exp < now) { delete db.sessions[k]; changed = true; }
-  }
-  if (changed) saveDb();
-}, 60 * 60 * 1000).unref();
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`log server listening on :${PORT}`);
